@@ -2,10 +2,12 @@
 
 规则（与需求逐条对应）：
 1. 每轮试跑最多把 TRIAL_QUOTA(=20) 笔查询交给新版，超额的直接走旧版，无需等待试跑结束。
-2. 新版答复成功 -> 用新版答复；新版报错或超时 -> 回落旧版答复，该笔仍计一次失败。
-3. 累计 FAILURE_LIMIT(=2) 次失败 -> 立即停止分流（回落全量旧版，未完成的在途请求不影响新轮）。
-4. 收齐 20 笔试跑结果且失败不足 2 次 -> 全量切换到新版。
-5. 停止后可马上重开；旧轮迟到的结果不计入新轮（round_id 校验）。
+2. 试跑中，每笔派给新版的查询**一拿到新版结果就立即记账**：成功计成功，报错/超时计失败，
+   不再等待旧版回落结束。
+3. 累计 FAILURE_LIMIT(=2) 次失败 -> 立即停止分流（回落全量旧版）。已经发出的回落照常完成。
+4. 收齐 20 笔新版结果且失败不足 2 次 -> 全量切换到新版，即使仍有查件在等旧版回落答复。
+5. 每个请求只在真正结束时写一条逐笔记录；在途查件不出现在逐笔表里。
+6. 停止后可马上重开；旧轮迟到的结果仍标原轮次、不计入新轮（round_id 校验）。
 """
 from __future__ import annotations
 
@@ -34,9 +36,11 @@ class Round:
     round_id: int
     mode: Mode
     dispatched: int = 0          # 已派给新版的笔数（含在途），上限 20
-    collected: int = 0           # 已收回结果的笔数（成功+失败）
+    collected: int = 0           # 已收回新版结果的笔数（成功+失败）
     failures: int = 0            # 新版报错/超时累计
     successes: int = 0
+    v2_in_flight: int = 0        # 已派新版、尚未拿到新版结果的笔数
+    fallbacks_pending: int = 0   # 新版已失败、仍在等旧版回落答复的笔数
     started_at: float = field(default_factory=time.time)
     ended_at: Optional[float] = None
     end_reason: Optional[str] = None
@@ -44,13 +48,14 @@ class Round:
 
 @dataclass
 class QueryRecord:
+    """一笔**已结束**的查件。每笔查询只会生成一条。"""
     seq: int
     tracking_no: str
     round_id: Optional[int]
-    target: str                  # 实际首选版本 v1/v2
-    answered_by: str             # 最终答复版本 v1/v2
-    fallback: bool               # 是否发生 v2->v1 回落
-    outcome: str                 # success / fallback / old_direct
+    target: str                    # 实际首选版本 v1/v2
+    answered_by: Optional[str]     # 最终答复版本 v1/v2；双端失败为 None
+    fallback: bool                 # 是否发生 v2->v1 回落
+    outcome: str                   # success / fallback / old_direct / fallback_failed / v1_failed
     http_status: int
     elapsed_ms: int
     detail: str
@@ -87,12 +92,15 @@ class GrayState:
                 "collected": r.collected,
                 "successes": r.successes,
                 "failures": r.failures,
+                "v2_in_flight": r.v2_in_flight,
+                "fallbacks_pending": r.fallbacks_pending,
                 "quota": TRIAL_QUOTA,
                 "failure_limit": FAILURE_LIMIT,
                 "started_at": r.started_at,
                 "ended_at": r.ended_at,
                 "end_reason": r.end_reason,
             },
+            # 只包含已结束的查件：每笔一条
             "recent_queries": [vars(q) for q in list(self.records)[:50]],
             "events": list(self.events)[:30],
         }
@@ -106,64 +114,141 @@ class GrayState:
             self._log_event("start", f"第 {rid} 轮试跑开始，配额 {TRIAL_QUOTA} 笔")
             return self.round
 
-    async def stop_trial(self, reason: str = "manual_stop") -> Optional[Round]:
-        """手动停止当前轮（SWITCHED 状态下即撤回新版，回到全量旧版）。"""
+    async def stop_trial(self, reason: str = "manual_stop") -> tuple[Optional[Round], bool]:
+        """手动停止当前轮（SWITCHED 状态下即撤回新版，回到全量旧版）。
+
+        返回 (当前轮, 是否本次真正执行了停止)。已停止的轮次再次调用为幂等 no-op。
+        """
         async with self._lock:
             r = self.round
             if r is None or r.mode not in (Mode.TRIAL_RUNNING, Mode.SWITCHED):
-                return r
+                return r, False
             r.mode = Mode.STOPPED
             r.ended_at = time.time()
             r.end_reason = reason
             self._log_event("stop", f"第 {r.round_id} 轮已停止：{reason}")
-            return r
+            return r, True
 
     # ---------- 查询路由 ----------
-    async def reserve(self) -> tuple[Optional[int], str]:
+    async def reserve(self) -> tuple[Optional[int], str, bool]:
         """决定一笔查询的首选版本，并在锁内原子占用配额。
 
-        返回 (round_id, target)。target 为 "v2" 时占用一个新版名额；
-        非试跑中/已超额/已停止时 target 为 "v1"，round_id 可能为 None。
+        返回 (round_id, target, trial_dispatch)：
+        - target 为 "v2" 时走新版；
+        - trial_dispatch 为 True 表示这笔占用本轮试跑配额，其新版结果才参与试跑计数。
         """
         async with self._lock:
             r = self.round
-            if r is None or r.mode != Mode.TRIAL_RUNNING:
-                if r is not None and r.mode == Mode.SWITCHED:
-                    # 全量切换后所有查询都走新版，但不占试跑配额
-                    return r.round_id, "v2"
-                return (r.round_id if r else None), "v1"
+            if r is None:
+                return None, "v1", False
+            if r.mode == Mode.TRIAL_RUNNING:
+                if r.dispatched >= TRIAL_QUOTA:
+                    # 超额直接走旧版，不必等试跑结束
+                    return r.round_id, "v1", False
+                r.dispatched += 1
+                r.v2_in_flight += 1
+                return r.round_id, "v2", True
+            if r.mode == Mode.SWITCHED:
+                # 全量切换后所有查询都走新版，但不占试跑配额、不参与试跑计数
+                return r.round_id, "v2", False
+            return r.round_id, "v1", False
 
-            if r.dispatched >= TRIAL_QUOTA:
-                # 超额直接走旧版，不必等试跑结束
-                return r.round_id, "v1"
+    async def record_v2_result(
+        self,
+        round_id: Optional[int],
+        tracking_no: str,
+        success: bool,
+        detail: str,
+    ) -> None:
+        """记录一笔试跑查件的新版结果（成功或失败），**不等待旧版回落**。
 
-            r.dispatched += 1
-            return r.round_id, "v2"
+        这是切流判定的唯一入口：第 2 次失败会在秒级内停止分流；第 20 笔结果
+        会在秒级内触发全量切换，即使另有一些查件还在等旧版答复。
+        """
+        async with self._lock:
+            r = self.round
+            if r is None or round_id != r.round_id:
+                # 旧轮新版结果不计入当前轮；逐笔记录在查件结束时统一标记迟到
+                return
 
-    async def record_outcome(
+            if r.v2_in_flight > 0:
+                r.v2_in_flight -= 1
+
+            # 回落在途计数与轮次状态无关，保证与 record_completion 的扣减配对
+            if not success:
+                r.fallbacks_pending += 1
+
+            # 本轮已经停止/切换后，在途的新版结果只用于完成该笔查件，不再改计数
+            if r.mode != Mode.TRIAL_RUNNING:
+                return
+
+            r.collected += 1
+            if success:
+                r.successes += 1
+            else:
+                r.failures += 1
+                self._log_event(
+                    "failure",
+                    f"第 {r.round_id} 轮失败 +1（{r.failures}/{FAILURE_LIMIT}）："
+                    f"{tracking_no} {detail}",
+                )
+
+            # 规则 3：累计 2 次失败立即停止分流（优先于达标切换）
+            if r.failures >= FAILURE_LIMIT:
+                r.mode = Mode.STOPPED
+                r.ended_at = time.time()
+                r.end_reason = "failure_limit_reached"
+                self._log_event(
+                    "auto_stop",
+                    f"第 {r.round_id} 轮累计 {r.failures} 次失败，立即停止分流，回退全量旧版",
+                )
+                return
+
+            # 规则 4：收齐 20 笔新版结果且失败不足 2 次 -> 全量切换
+            if r.collected >= TRIAL_QUOTA and r.failures < FAILURE_LIMIT:
+                r.mode = Mode.SWITCHED
+                r.ended_at = time.time()
+                r.end_reason = "trial_passed"
+                self._log_event(
+                    "switch",
+                    f"第 {r.round_id} 轮收齐 {TRIAL_QUOTA} 笔新版结果"
+                    f"（成功 {r.successes}，失败 {r.failures}），全量切换新版",
+                )
+
+    async def record_completion(
         self,
         round_id: Optional[int],
         tracking_no: str,
         target: str,
-        answered_by: str,
+        answered_by: Optional[str],
         fallback: bool,
         http_status: int,
         elapsed_ms: int,
         detail: str,
+        fallback_started: bool = False,
     ) -> None:
-        """登记一笔查询结果；同时推进状态机。"""
+        """记录一笔**已结束**的查件（成功答复、回落答复或双端失败 502）。
+
+        只负责逐笔展示与回落在途计数，不再推进切流判定；切流判定已经在
+        ``record_v2_result`` 中按新版结果时刻完成。
+        """
         async with self._lock:
             r = self.round
-            current_id = r.round_id if r else None
-            stale = (round_id is not None and r is None) or (
-                r is not None and round_id != r.round_id
-            )
+            same_round = r is not None and round_id == r.round_id
+            stale = round_id is not None and not same_round
 
-            outcome = (
-                "old_direct"
-                if target == "v1" and answered_by == "v1" and not fallback
-                else ("fallback" if fallback else "success")
-            )
+            if same_round and fallback_started and r.fallbacks_pending > 0:
+                r.fallbacks_pending -= 1
+
+            if http_status == 502:
+                outcome = "fallback_failed" if target == "v2" else "v1_failed"
+            elif target == "v1" and answered_by == "v1" and not fallback:
+                outcome = "old_direct"
+            elif fallback:
+                outcome = "fallback"
+            else:
+                outcome = "success"
+
             rec = QueryRecord(
                 seq=next(self._record_seq),
                 tracking_no=tracking_no,
@@ -178,50 +263,17 @@ class GrayState:
             )
             self.records.appendleft(rec)
 
-            # 旧轮迟到结果：只留日志，不计入新轮
             if stale:
                 self._log_event(
                     "stale",
-                    f"第 {round_id} 轮迟到结果（{tracking_no}，{answered_by}）已忽略，"
-                    f"当前为第 {current_id} 轮",
+                    f"第 {round_id} 轮迟到结果（{tracking_no}，"
+                    f"{answered_by or f'HTTP {http_status}'}）已忽略，"
+                    f"当前为第 {r.round_id if r else None} 轮",
                 )
-                return
-
-            # 只有试跑中、且这笔确实派给了新版，才参与试跑计数
-            if r is None or r.mode != Mode.TRIAL_RUNNING or target != "v2":
-                return
-
-            r.collected += 1
-            if fallback:
-                r.failures += 1
+            elif http_status == 502:
                 self._log_event(
-                    "failure",
-                    f"第 {r.round_id} 轮失败 +1（{r.failures}/{FAILURE_LIMIT}）："
-                    f"{tracking_no} {detail}",
-                )
-            else:
-                r.successes += 1
-
-            # 规则 3：累计 2 次失败立即停止分流
-            if r.failures >= FAILURE_LIMIT:
-                r.mode = Mode.STOPPED
-                r.ended_at = time.time()
-                r.end_reason = "failure_limit_reached"
-                self._log_event(
-                    "auto_stop",
-                    f"第 {r.round_id} 轮累计 {r.failures} 次失败，立即停止分流，回退全量旧版",
-                )
-                return
-
-            # 规则 4：收齐 20 笔且失败不足 2 次 -> 全量切换
-            if r.collected >= TRIAL_QUOTA and r.failures < FAILURE_LIMIT:
-                r.mode = Mode.SWITCHED
-                r.ended_at = time.time()
-                r.end_reason = "trial_passed"
-                self._log_event(
-                    "switch",
-                    f"第 {r.round_id} 轮收齐 {TRIAL_QUOTA} 笔结果"
-                    f"（成功 {r.successes}，失败 {r.failures}），全量切换新版",
+                    "fallback_failed",
+                    f"第 {round_id} 轮双端失败（{tracking_no}）：{detail}",
                 )
 
 

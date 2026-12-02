@@ -95,6 +95,18 @@
       <button class="btn-green" id="btnResetSim">恢复正常</button>
     </div>
     <div class="hint" id="simHint">当前注入：-</div>
+    <h2 style="margin-top:16px">旧版故障注入（仅用于演示双端失败 502）</h2>
+    <div class="row">
+      <select id="v1SimMode">
+        <option value="normal">normal 正常</option>
+        <option value="error">error 直接报错 500</option>
+        <option value="slow">slow 延迟（模拟回落很慢）</option>
+      </select>
+      <input type="number" id="v1SimDelay" value="3" min="0" step="0.5" title="slow 延迟秒数" />
+      <button class="btn-gray" id="btnApplyV1Sim">应用</button>
+      <button class="btn-green" id="btnResetV1Sim">恢复 v1</button>
+    </div>
+    <div class="hint" id="v1SimHint">当前 v1 注入：-（v1 slow + v2 slow 可演示回落未完成时切流）</div>
   </section>
 
   <section class="card">
@@ -159,7 +171,9 @@ function render(snap) {
     $('roundInfo').innerHTML = `
       <span class="k">轮次</span><span>#${r.round_id}</span>
       <span class="k">已派新版</span><span>${r.dispatched} / ${r.quota}</span>
-      <span class="k">已收结果</span><span>${r.collected} / ${r.quota}</span>
+      <span class="k">已收新版结果</span><span>${r.collected} / ${r.quota}</span>
+      <span class="k">新版在途</span><span>${r.v2_in_flight ?? 0}</span>
+      <span class="k">回落在途</span><span>${r.fallbacks_pending ?? 0}</span>
       <span class="k">成功</span><span style="color:var(--green)">${r.successes}</span>
       <span class="k">失败</span><span style="color:${r.failures ? 'var(--red)' : 'var(--muted)'}">${r.failures} / ${r.failure_limit}</span>
       <span class="k">结束原因</span><span>${r.end_reason ?? '-'}</span>`;
@@ -168,13 +182,17 @@ function render(snap) {
 
   $('queryTbody').innerHTML = (snap.recent_queries || []).map(q => {
     const stale = q.detail.startsWith('stale_round_ignored');
-    const resClass = stale ? 'stale' : q.outcome;
-    const resText = stale ? '旧轮迟到(忽略)' : ({success:'新版成功', fallback:'回落旧版(计失败)', old_direct:'直接旧版'})[q.outcome];
+    const resClass = stale ? 'stale' : (q.outcome === 'fallback_failed' || q.outcome === 'v1_failed' ? 'fallback' : q.outcome);
+    const resText = stale ? '旧轮迟到(原轮次)' : ({
+      success:'新版成功', fallback:'回落旧版(计失败)',
+      old_direct:'直接旧版', fallback_failed:'双端失败 502', v1_failed:'旧版失败 502'
+    })[q.outcome] || q.outcome;
+    const answered = q.answered_by ?? (q.http_status === 502 ? '502' : '—');
     return `<tr>
       <td>${q.seq}</td><td>${fmtTime(q.at)}</td><td>${q.round_id ?? '-'}</td>
       <td>${q.tracking_no}</td>
       <td><span class="tag ${q.target}">${q.target}</span></td>
-      <td><span class="tag ${q.answered_by}">${q.answered_by}</span>${q.fallback ? ' <span class="tag fallback">fallback</span>' : ''}</td>
+      <td><span class="tag ${q.answered_by ?? 'fallback'}">${answered}</span>${q.fallback ? ' <span class="tag fallback">fallback</span>' : ''}</td>
       <td><span class="tag ${resClass}">${resText}</span></td>
       <td>${q.http_status}</td><td>${q.elapsed_ms}</td><td>${q.detail}</td>
     </tr>`;
@@ -187,9 +205,12 @@ function render(snap) {
 
 async function refresh() {
   try {
-    const [snap, sim] = await Promise.all([api('/api/status'), api('/api/simulate')]);
+    const [snap, sim, v1sim] = await Promise.all([
+      api('/api/status'), api('/api/simulate'), api('/api/simulate/v1')
+    ]);
     render(snap);
     $('simHint').textContent = `当前注入：mode=${sim.mode}, delay=${sim.delay}s, error_rate=${sim.error_rate}`;
+    $('v1SimHint').textContent = `当前 v1 注入：mode=${v1sim.mode}, delay=${v1sim.delay}s`;
   } catch (e) {
     $('modeBadge').textContent = '网关不可达: ' + e.message;
   }
@@ -212,14 +233,24 @@ $('btnApplySim').onclick = async () => {
   refresh();
 };
 $('btnResetSim').onclick = async () => { await api('/api/simulate/reset', { method:'POST' }); refresh(); };
+$('btnApplyV1Sim').onclick = async () => {
+  await api('/api/simulate/v1', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ mode: $('v1SimMode').value, delay: parseFloat($('v1SimDelay').value) })
+  });
+  refresh();
+};
+$('btnResetV1Sim').onclick = async () => { await api('/api/simulate/v1/reset', { method:'POST' }); refresh(); };
 
 async function queryOne(tn) {
   const t0 = performance.now();
   try {
-    const r = await fetch(`/track?tracking_no=${encodeURIComponent(tn)}`).then(x => x.json());
-    return { tracking_no: tn, ok:true, answered_by:r.answered_by, target:r.target,
-             fallback:r.fallback, round_id:r.round_id, elapsed_ms:r.elapsed_ms,
-             wall_ms: Math.round(performance.now() - t0) };
+    const resp = await fetch(`/track?tracking_no=${encodeURIComponent(tn)}`);
+    const r = await resp.json();
+    return { tracking_no: tn, ok:resp.ok, http_status:resp.status,
+             answered_by: r.answered_by ?? (resp.status === 502 ? '502' : null),
+             target:r.target, fallback:r.fallback, round_id:r.round_id,
+             elapsed_ms:r.elapsed_ms, wall_ms: Math.round(performance.now() - t0) };
   } catch (e) {
     return { tracking_no: tn, ok:false, error:String(e), wall_ms: Math.round(performance.now() - t0) };
   }
@@ -243,15 +274,17 @@ $('btnBatch').onclick = async () => {
   const results = await Promise.all(tns.map(queryOne));
   const wall = Math.round(performance.now() - t0);
   const byVer = {};
-  let fallbacks = 0;
+  let fallbacks = 0, failures502 = 0;
   for (const r of results) {
-    const k = r.answered_by || 'error';
+    const k = r.answered_by || (r.http_status === 502 ? '502' : 'error');
     byVer[k] = (byVer[k] || 0) + 1;
     if (r.fallback) fallbacks++;
+    if (r.http_status === 502) failures502++;
   }
   $('batchOut').textContent =
     `批次 ${stamp}：共 ${n} 笔，并发墙钟 ${wall}ms\n` +
-    `实际答复版本分布：${JSON.stringify(byVer)}\n回落笔数（计失败）：${fallbacks}\n\n` +
+    `实际答复版本分布：${JSON.stringify(byVer)}\n` +
+    `回落笔数（计失败）：${fallbacks}，双端失败(502)：${failures502}\n\n` +
     results.map(r => JSON.stringify(r)).join('\n');
   refresh();
 };

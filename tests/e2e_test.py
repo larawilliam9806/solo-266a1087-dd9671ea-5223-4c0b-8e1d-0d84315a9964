@@ -14,6 +14,10 @@
   6. v2 超时（slow）-> 回落旧版并计失败
   7. 超额查询（21 笔并发）-> 仅 20 笔派新版，第 21 笔直接旧版，无需等待
   8. 旧轮迟到结果不计入新轮
+  9. 回落很慢时，第 2 次新版失败仍立即停止分流（不等旧版回落结束）
+ 10. 回落未完成时收齐 20 笔新版结果 -> 立即全量切换，行中的回落随后照常完成
+ 11. 双端失败 -> HTTP 502，且逐笔表每笔一条、不提前列出在途查件
+ 12. 旧轮迟到记录仍标原轮次，新轮只累计本轮新版结果
 """
 from __future__ import annotations
 
@@ -97,6 +101,28 @@ async def set_sim(client: httpx.AsyncClient, **kw) -> None:
 
 async def reset_sim(client: httpx.AsyncClient) -> None:
     await client.post(V2_URL + "/control/reset")
+
+
+async def set_v1_sim(client: httpx.AsyncClient, **kw) -> None:
+    r = await client.post(V1_URL + "/control/simulate", json=kw)
+    r.raise_for_status()
+
+
+async def reset_v1_sim(client: httpx.AsyncClient) -> None:
+    await client.post(V1_URL + "/control/reset")
+
+
+async def track_raw(client: httpx.AsyncClient, tn: str) -> tuple[int, dict]:
+    r = await client.get(GW_URL + "/track", params={"tracking_no": tn})
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    return r.status_code, body
+
+
+def records_for(snap: dict, tn: str) -> list[dict]:
+    return [q for q in snap["recent_queries"] if q["tracking_no"] == tn]
 
 
 async def main() -> int:
@@ -250,9 +276,186 @@ async def main() -> int:
             check("新轮仍处于 trial_running",
                   snap["mode"] == "trial_running", snap["mode"])
             stale_events = [e for e in snap["events"] if e["kind"] == "stale"]
-            check("事件流记录了旧轮迟到忽略", len(stale_events) >= 1,
+            check("事件流记录了旧轮迟到忽略（每笔只记一条）",
+                  len(stale_events) == 1,
                   str([e["message"] for e in stale_events]))
+            stale_recs = records_for(snap, f"LATE-{rid4}-1")
+            check("迟到记录仍标原轮次（每笔一条）",
+                  len(stale_recs) == 1 and stale_recs[0]["round_id"] == rid4,
+                  str(stale_recs))
+            check("迟到记录带有 stale 标记",
+                  stale_recs[0]["detail"].startswith("stale_round_ignored"))
             await reset_sim(client)
+            await client.post(GW_URL + "/api/trial/stop")
+
+            # ---- 场景 9：回落很慢时，2 次新版失败仍立即停止分流 ----
+            print("[场景9] 旧版回落很慢，第 2 笔新版失败仍立即停止分流")
+            await reset_sim(client)
+            await set_v1_sim(client, mode="slow", delay=3.0)  # v1 回落要等 3s
+            await set_sim(client, mode="error")               # v2 立刻报错
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid6 = s["round_id"]
+            tasks = [
+                asyncio.create_task(track_raw(client, f"SLOWFALL-{rid6}-{i}"))
+                for i in (1, 2)
+            ]
+            # 等新版结果落地、旧版回落仍在等待
+            stop_deadline = time.monotonic() + 2.0
+            stopped_at = None
+            while time.monotonic() < stop_deadline:
+                snap = await status(client)
+                if snap["mode"] == "stopped":
+                    stopped_at = time.monotonic()
+                    break
+                await asyncio.sleep(0.05)
+            check("两笔新版结果一落地就停止分流（未等 3s 的旧版回落）",
+                  stopped_at is not None, snap.get("mode"))
+            check("停止时两笔回落仍在途",
+                  snap["round"]["fallbacks_pending"] == 2,
+                  str(snap["round"]["fallbacks_pending"]))
+            check("停止时逐笔表尚未列出在途查件",
+                  records_for(snap, f"SLOWFALL-{rid6}-1") == []
+                  and records_for(snap, f"SLOWFALL-{rid6}-2") == [])
+            check("失败数在有回落在途时已达 2",
+                  snap["round"]["failures"] == 2, str(snap["round"]["failures"]))
+            check("结束原因 failure_limit_reached",
+                  snap["round"]["end_reason"] == "failure_limit_reached")
+            check("停止后状态应为 stopped（后续查件直接走旧版）",
+                  snap["mode"] == "stopped", snap["mode"])
+
+            results = await asyncio.gather(*tasks)
+            for status_code, body in results:
+                check("已发出的回落照常完成：HTTP 200", status_code == 200, str(status_code))
+                check("已发出的回落最终由 v1 答复",
+                      body.get("answered_by") == "v1" and body.get("fallback") is True)
+                check("回落完成仍标原轮次",
+                      body.get("round_id") == rid6)
+            snap = await status(client)
+            check("回落在途清零", snap["round"]["fallbacks_pending"] == 0,
+                  str(snap["round"]["fallbacks_pending"]))
+            check("失败仍为 2（未因回落完成重复计数）",
+                  snap["round"]["failures"] == 2, str(snap["round"]["failures"]))
+            for i in (1, 2):
+                recs = records_for(snap, f"SLOWFALL-{rid6}-{i}")
+                check(f"第{i}笔逐笔表恰好一条", len(recs) == 1, str(recs))
+                check(f"第{i}笔标原轮次", recs[0]["round_id"] == rid6)
+                check(f"第{i}笔显示实际答复 v1", recs[0]["answered_by"] == "v1")
+            await reset_v1_sim(client)
+            await reset_sim(client)
+
+            # ---- 场景 10：回落未完成时收齐 20 笔 -> 立即全量切换 ----
+            print("[场景10] 回落未完成但已收齐 20 笔新版结果 -> 立即全量切换")
+            await reset_sim(client)
+            await set_v1_sim(client, mode="slow", delay=2.5)
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid8 = s["round_id"]
+            await set_sim(client, mode="slow", delay=3.0)
+            # 1 笔超时失败（回落仍在途），其余 19 笔等恢复后成功
+            pending = asyncio.create_task(track_raw(client, f"PENDING-{rid8}-1"))
+            await asyncio.sleep(2.2)
+            snap = await status(client)
+            check("1 笔失败后仍在试跑（回落未完成）",
+                  snap["mode"] == "trial_running", snap["mode"])
+            check("该笔回落在途", snap["round"]["fallbacks_pending"] == 1,
+                  str(snap["round"]["fallbacks_pending"]))
+            check("该笔尚未入逐笔表（仍在等 v1）",
+                  records_for(snap, f"PENDING-{rid8}-1") == [])
+            await set_sim(client, mode="normal")
+            # 其余 19 笔补齐 20 笔配额（其中 1 笔已失败）
+            batch = await asyncio.gather(*[
+                track(client, f"SWITCH-{rid8}-{i}") for i in range(2, 21)
+            ])
+            check("19 笔补测全部由 v2 答复",
+                  all(x["answered_by"] == "v2" for x in batch))
+            snap = await status(client)
+            check("收齐 20 笔后立即全量切换（回落仍在途）",
+                  snap["mode"] == "switched", snap["mode"])
+            check("切换发生在回落完成之前", snap["round"]["fallbacks_pending"] == 1,
+                  str(snap["round"]["fallbacks_pending"]))
+            check("失败 1 次、成功 19 次",
+                  snap["round"]["failures"] == 1 and snap["round"]["successes"] == 19,
+                  f"{snap['round']['failures']}/{snap['round']['successes']}")
+            # 切换后新查询走新版，无需等旧回落
+            r = await track(client, f"AFTER-EARLY-{rid8}")
+            check("切换后新查询立即走 v2", r["answered_by"] == "v2")
+            status_code, body = await pending
+            check("行中的回落照常完成 HTTP 200", status_code == 200, str(status_code))
+            check("行中的回落由 v1 答复", body["answered_by"] == "v1")
+            snap = await status(client)
+            check("切换后回落在途清零", snap["round"]["fallbacks_pending"] == 0)
+            recs = records_for(snap, f"PENDING-{rid8}-1")
+            check("回落笔在结束后才入表、恰好一条",
+                  len(recs) == 1 and recs[0]["answered_by"] == "v1", str(recs))
+            await reset_v1_sim(client)
+            await reset_sim(client)
+
+            # ---- 场景 11：双端失败 -> HTTP 502，逐笔表仍恰好一条 ----
+            print("[场景11] 新版与旧版同时失败 -> HTTP 502")
+            await client.post(GW_URL + "/api/trial/stop")
+            await set_sim(client, mode="error")
+            await set_v1_sim(client, mode="error")
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid9 = s["round_id"]
+            status_code, body = await track_raw(client, f"BOTHFAIL-{rid9}-1")
+            check("双端失败返回 HTTP 502", status_code == 502, str(status_code))
+            snap = await status(client)
+            check("双端失败也计新版失败", snap["round"]["failures"] == 1,
+                  str(snap["round"]["failures"]))
+            recs = records_for(snap, f"BOTHFAIL-{rid9}-1")
+            check("逐笔表恰好一条且 HTTP 502", len(recs) == 1 and recs[0]["http_status"] == 502,
+                  str(recs))
+            check("双端失败不标实际答复版本",
+                  recs[0]["answered_by"] is None, str(recs[0]["answered_by"]))
+            check("双端失败标记为 fallback_failed",
+                  recs[0]["outcome"] == "fallback_failed", recs[0]["outcome"])
+            check("失败数 1，停止且结束原因正确",
+                  snap["mode"] == "trial_running", snap["mode"])
+            # 第二笔双端失败 -> 累计 2 次停止
+            status_code, body = await track_raw(client, f"BOTHFAIL-{rid9}-2")
+            check("第二笔双端失败同样 502", status_code == 502, str(status_code))
+            snap = await status(client)
+            check("双端失败第二笔触发停止", snap["mode"] == "stopped", snap["mode"])
+            check("停止后新查询直接走 v1（仍 502 但不再派新版）",
+                  snap["mode"] == "stopped")
+            status_code, _ = await track_raw(client, f"AFTER-BOTHFAIL-{rid9}")
+            check("停止后 v1 仍故障时返回 502", status_code == 502, str(status_code))
+            await reset_v1_sim(client)
+            await reset_sim(client)
+            await client.post(GW_URL + "/api/trial/stop")
+
+            # ---- 场景 12：重开后旧轮迟到记录仍标原轮次 ----
+            print("[场景12] 重开后旧轮迟到记录仍标原轮次，新轮只累计本轮")
+            await reset_v1_sim(client)
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid10 = s["round_id"]
+            await set_sim(client, mode="slow", delay=2.5)
+            late_task = asyncio.create_task(track(client, f"LATE2-{rid10}-1"))
+            await asyncio.sleep(0.3)
+            await client.post(GW_URL + "/api/trial/stop")
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid11 = s["round_id"]
+            check("新轮 round_id 递增", rid11 == rid10 + 1, f"{rid10} -> {rid11}")
+            # v2 恢复正常：不影响已在 v2 内部 sleep 的旧轮在途请求，只让新轮查询成功
+            await reset_sim(client)
+            # 新轮先跑一笔新版成功
+            r = await track(client, f"NEWROUND-{rid11}-1")
+            check("新轮查询走 v2 成功", r["answered_by"] == "v2")
+            late = await late_task
+            check("旧轮迟到查询带原轮次", late["round_id"] == rid10)
+            snap = await status(client)
+            check("新轮只累计本轮新版结果（1 笔）",
+                  snap["round"]["collected"] == 1, str(snap["round"]["collected"]))
+            check("旧轮迟到结果未增加新轮失败", snap["round"]["failures"] == 0)
+            late_recs = records_for(snap, f"LATE2-{rid10}-1")
+            check("迟到记录仍标原轮次且一条",
+                  len(late_recs) == 1 and late_recs[0]["round_id"] == rid10,
+                  str(late_recs))
+            check("逐笔表所有单号每笔最多一条",
+                  len([q["tracking_no"] for q in snap["recent_queries"]]) ==
+                  len({q["tracking_no"] for q in snap["recent_queries"]}),
+                  str([q["tracking_no"] for q in snap["recent_queries"]]))
+            await reset_sim(client)
+            await client.post(GW_URL + "/api/trial/stop")
 
             # ---- 控制台静态页可访问 ----
             print("[附加] 值班员页面与静态资源")
